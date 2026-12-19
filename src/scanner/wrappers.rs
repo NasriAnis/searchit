@@ -1,14 +1,32 @@
 use html2text::from_read;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use crate::index::{ExtractedFile, FileEntry, FileStamp, Kind};
 use crate::scanner::error_handling::ScanError;
 use crate::token::clean_extracted_text;
 
-pub fn extract(path: &Path, kind: Kind, stamp: FileStamp) -> Result<ExtractedFile, ScanError> {
+/// True if poppler's `pdftotext` is installed. It is ~10x faster than the
+/// pure-Rust `pdf-extract` and copes with many PDFs that `pdf-extract`
+/// rejects (e.g. "InvalidTrailer"), so it is preferred when present.
+pub fn pdftotext_available() -> bool {
+    Command::new("pdftotext")
+        .arg("-v")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+}
+
+pub fn extract(
+    path: &Path,
+    kind: Kind,
+    stamp: FileStamp,
+    use_pdftotext: bool,
+) -> Result<ExtractedFile, ScanError> {
     let raw_pages: Vec<String> = match kind {
-        Kind::Pdf => extract_pdf_pages(path)?,
+        Kind::Pdf => extract_pdf_pages(path, use_pdftotext)?,
         Kind::Html => {
             let bytes = std::fs::read(path)?;
             // a huge width: we don't want html2text to wrap lines
@@ -36,13 +54,44 @@ pub fn extract(path: &Path, kind: Kind, stamp: FileStamp) -> Result<ExtractedFil
     })
 }
 
-fn extract_pdf_pages(path: &Path) -> Result<Vec<String>, ScanError> {
+fn extract_pdf_pages(path: &Path, use_pdftotext: bool) -> Result<Vec<String>, ScanError> {
+    if use_pdftotext {
+        match pdftotext(path) {
+            Ok(pages) => return Ok(pages),
+            Err(e) => eprintln!(
+                "WARN: pdftotext failed on {}: {e}, trying pdf-extract",
+                path.display()
+            ),
+        }
+    }
     // pdf-extract panics on some malformed files; turn that into an error.
     panic::catch_unwind(AssertUnwindSafe(|| {
         pdf_extract::extract_text_by_pages(path)
     }))
     .map_err(|_| ScanError::Pdf("pdf-extract panicked on this file".to_string()))?
     .map_err(|e| ScanError::Pdf(e.to_string()))
+}
+
+fn pdftotext(path: &Path) -> Result<Vec<String>, ScanError> {
+    let out = Command::new("pdftotext")
+        .args(["-q", "-enc", "UTF-8"])
+        .arg(path)
+        .arg("-")
+        .stdin(Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        return Err(ScanError::Pdf(format!(
+            "pdftotext exited with {}",
+            out.status
+        )));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    // pages are separated by form feeds; the last one is followed by one too
+    let mut pages: Vec<String> = text.split('\x0c').map(str::to_string).collect();
+    if pages.last().is_some_and(|p| p.trim().is_empty()) {
+        pages.pop();
+    }
+    Ok(pages)
 }
 
 /// Every indexable file under `path`, symlinks and hidden entries skipped.

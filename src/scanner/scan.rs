@@ -92,6 +92,12 @@ pub fn run(args: Vec<String>) -> Result<(), ScanError> {
     // book being parsed alone at the very end while other cores sit idle.
     jobs.sort_by_key(|j| std::cmp::Reverse(j.stamp.size));
 
+    let use_pdftotext = wrappers::pdftotext_available();
+    if !use_pdftotext && jobs.iter().any(|j| j.kind == Kind::Pdf) {
+        println!(
+            "INFO: `pdftotext` (poppler) not found, using pdf-extract. Installing poppler makes scanning much faster."
+        );
+    }
     let n_workers = config::workers().min(jobs.len()).max(1);
     println!(
         "INFO: {} file(s) unchanged, {} to parse with {} worker(s), {} removed",
@@ -105,7 +111,7 @@ pub fn run(args: Vec<String>) -> Result<(), ScanError> {
     let parse_started = Instant::now();
     let (job_tx, results_rx, handles) = spawn_worker_pool(n_workers, move |job: ScanJob| {
         let t = Instant::now();
-        wrappers::extract(&job.path, job.kind, job.stamp)
+        wrappers::extract(&job.path, job.kind, job.stamp, use_pdftotext)
             .map(|ex| (ex, t.elapsed()))
             .map_err(|e| ScanError::InFile(job.path, Box::new(e)))
     });
