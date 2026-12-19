@@ -16,6 +16,11 @@ pub const PREFIX_MAX_EXTRA_CHARS: usize = 3;
 pub const PREFIX_MATCH_WEIGHT: f64 = 0.7;
 /// How many top pages get re-ranked for phrases / proximity.
 pub const CANDIDATES_FOR_RERANK: usize = 200;
+/// Score multiplier when query words appear next to each other, in order:
+/// x(1 + weight) when every consecutive pair is found.
+pub const PROXIMITY_WEIGHT: f64 = 1.0;
+/// Score multiplier for pages that look like a table of contents.
+pub const TOC_PENALTY: f64 = 0.3;
 /// Words shown in a result snippet.
 pub const SNIPPET_TOKENS: usize = 30;
 

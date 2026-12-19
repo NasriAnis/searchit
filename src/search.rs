@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::config::{
     BM25_B, BM25_K1, CANDIDATES_FOR_RERANK, PREFIX_MATCH_WEIGHT, PREFIX_MAX_EXTRA_CHARS,
-    PREFIX_MIN_LEN, SNIPPET_TOKENS,
+    PREFIX_MIN_LEN, PROXIMITY_WEIGHT, SNIPPET_TOKENS, TOC_PENALTY,
 };
 use crate::index::Index;
 use crate::token;
@@ -181,10 +181,15 @@ pub fn search(index: &Index, input: &str, limit: usize) -> SearchOutput {
         if !query.phrases.iter().all(|ph| contains_phrase(&seq, ph)) {
             continue;
         }
-        let bonus = 1.0 + 0.5 * proximity(&toks, query.sequence.len());
+        let bonus = 1.0 + PROXIMITY_WEIGHT * proximity(&toks, query.sequence.len());
+        let penalty = if looks_like_toc(text) {
+            TOC_PENALTY
+        } else {
+            1.0
+        };
         hits.push(Hit {
             page,
-            score: score * bonus,
+            score: score * bonus * penalty,
             snippet: Vec::new(),
         });
     }
@@ -264,6 +269,19 @@ fn contains_phrase(seq: &[&str], phrase: &[String]) -> bool {
         || seq
             .windows(phrase.len())
             .any(|w| w.iter().zip(phrase).all(|(a, b)| *a == b))
+}
+
+/// Tables of contents (and similar index pages) contain every keyword of
+/// the book packed together, so they match everything. pdftotext renders
+/// their dot leaders as ". . . . ." - a page full of those is not content.
+fn looks_like_toc(text: &str) -> bool {
+    let total = text.chars().count();
+    if total == 0 {
+        return false;
+    }
+    let dots =
+        text.matches(". .").count() + text.matches("…").count() * 2 + text.matches("...").count();
+    dots * 2 * 100 / total >= 10
 }
 
 /// Fraction of consecutive query-word pairs (q[i], q[i+1]) that appear
@@ -442,6 +460,21 @@ mod tests {
         let out = search(&idx, "\"virtual memory\"", 10);
         assert_eq!(out.hits.len(), 1);
         assert_eq!(out.hits[0].page, 1);
+    }
+
+    #[test]
+    fn toc_pages_are_penalised() {
+        let toc = "1. Virtual memory . . . . . . . . . . . . . . . . . 12 2. Page tables . . . . . . . . . . . . . . . . . . . . . . 14";
+        assert!(looks_like_toc(toc));
+        assert!(!looks_like_toc(
+            "The page table maps virtual memory. It is fast... sometimes."
+        ));
+        let body = format!("a page table maps virtual memory addresses {}", filler(40));
+        let idx = index_of(&[toc, &body, &filler(30)]);
+        assert_eq!(
+            search(&idx, "virtual memory page table", 10).hits[0].page,
+            1
+        );
     }
 
     #[test]
