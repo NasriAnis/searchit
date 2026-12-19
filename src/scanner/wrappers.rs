@@ -18,7 +18,7 @@ pub fn extract_text_data(path: &Path) -> Result<Vec<Doc>, ScanError> {
     let mut f = File::open(path)?;
     let mut buffer = String::new();
     f.read_to_string(&mut buffer)?;
-    let words_vec = token::count_individual_token(token::tokenize(buffer));
+    let words_vec = token::count_individual_token(token::tokenize(&buffer));
     let loc = Loc {
         path: path.to_path_buf(),
         page: 1,
@@ -36,7 +36,7 @@ pub fn extract_pdf_data(path: &Path) -> Result<Vec<Doc>, ScanError> {
     let words_vector = extract_text_by_pages(path)?;
 
     for (page, w) in (0_u32..).zip(words_vector) {
-        let tokens_hashmap = token::count_individual_token(token::tokenize(w));
+        let tokens_hashmap = token::count_individual_token(token::tokenize(&token::clean_extracted_text(&w)));
         file_objects.push(Doc {
             loc: Loc {
                 path: path.to_path_buf(),
@@ -54,7 +54,7 @@ pub fn extract_html_data(path: &Path) -> Result<Vec<Doc>, ScanError> {
     let mut buffer = String::new();
     f.read_to_string(&mut buffer)?;
     let words_string = from_read(buffer.as_bytes(), 20).unwrap(); // result fix
-    let words_vec = token::count_individual_token(token::tokenize(words_string));
+    let words_vec = token::count_individual_token(token::tokenize(&words_string));
     let loc = Loc {
         path: path.to_path_buf(),
         page: 1,
@@ -116,7 +116,7 @@ pub fn compute_tf_idf_wrapper(file_objects: Vec<Doc>) -> Result<(), ScanError> {
     for doc in file_objects {
         std::fs::create_dir_all(TFIDF_TO_WORD_PATH)?;
         let words_hashmap = doc.words;
-        let w_count_in_d: usize = words_hashmap.values().sum(); // number of words in document
+        let w_count_in_d: u32 = words_hashmap.values().sum(); // number of words in document
         let mut tf_to_word: HashMap<String, f64> = HashMap::new();
 
         for w in words_hashmap {

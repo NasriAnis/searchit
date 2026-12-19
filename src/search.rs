@@ -12,7 +12,7 @@ pub fn run(args: Vec<String>) -> Result<Vec<(DocTfIdf, f64)>, io::Error> {
     }
 
     // tokenize user search query
-    let user_tokens = token::tokenize(args[2].clone());
+    let user_tokens = token::tokenize(&args[2]);
 
     // get stored data
     let deserialized_data = DocTfIdf::deserialize(TFIDF_TO_WORD_PATH)?;

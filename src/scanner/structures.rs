@@ -4,7 +4,7 @@ use std::{collections::HashMap, path::PathBuf};
 pub struct Doc {
     pub loc: Loc,
     pub extension: String,
-    pub words: HashMap<String, usize>,
+    pub words: HashMap<String, u32>,
 }
 
 #[derive(Debug)]
