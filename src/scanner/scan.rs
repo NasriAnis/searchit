@@ -1,91 +1,174 @@
-use crate::config::MAX_WORKERS;
-use crate::workers::spawn_worker_pool;
-use std::{path::Path, path::PathBuf, vec};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Instant;
 
+use crate::config;
+use crate::index::{ExtractedFile, FileStamp, Index, Kind};
 use crate::scanner::error_handling::ScanError;
-use crate::scanner::structures::Doc;
 use crate::scanner::wrappers;
+use crate::workers::spawn_worker_pool;
 
-enum ScanJob {
-    Pdf(PathBuf),
-    Html(PathBuf),
-    Txt(PathBuf),
+struct ScanJob {
+    path: PathBuf,
+    kind: Kind,
+    stamp: FileStamp,
 }
 
 pub fn run(args: Vec<String>) -> Result<(), ScanError> {
-    if args.len() < 3 {
+    if args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
         wrappers::help();
-        return Err(ScanError::CommandError("Not enought arguments".to_string()));
+        return Ok(());
     }
-    let path = Path::new(&args[2]);
+    let started = Instant::now();
+    let index_path = config::index_path();
 
-    println!("INFO: reading directory");
-    let files_path = wrappers::recursive_read_directory(path)?;
+    // The previous index is the cache: unchanged files are not parsed again.
+    let previous = match Index::load(&index_path) {
+        Ok(idx) => Some(idx),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            eprintln!("WARN: ignoring existing index ({e}), rebuilding from scratch");
+            None
+        }
+    };
 
-    let (job_tx, results_rx, handles) =
-        spawn_worker_pool(MAX_WORKERS, |job: ScanJob| -> Result<Vec<Doc>, ScanError> {
-            match job {
-                ScanJob::Pdf(path) => wrappers::extract_pdf_data(&path),
-                ScanJob::Html(path) => wrappers::extract_html_data(&path),
-                ScanJob::Txt(path) => wrappers::extract_text_data(&path),
+    let roots: Vec<PathBuf> = if args.len() > 2 {
+        args[2..]
+            .iter()
+            .map(|a| {
+                std::fs::canonicalize(a)
+                    .map_err(|e| ScanError::InFile(a.into(), Box::new(e.into())))
+            })
+            .collect::<Result<_, _>>()?
+    } else {
+        match &previous {
+            Some(idx) if !idx.roots.is_empty() => idx.roots.clone(),
+            _ => {
+                wrappers::help();
+                return Err(ScanError::CommandError(
+                    "no directory given and nothing scanned before".into(),
+                ));
             }
-        });
+        }
+    };
+    let mut cache: HashMap<PathBuf, ExtractedFile> =
+        previous.map(Index::into_extracted).unwrap_or_default();
 
-    for path in files_path {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("unknown");
-        println!("INFO: incoming scan of {path:?}");
-        match ext {
-            "pdf" => {
-                if job_tx.send(ScanJob::Pdf(path)).is_err() {
-                    eprintln!("FATAL: worker pool is dead, aborting scan");
-                    break; // no point sending more, nobody will receive them
-                }
+    for r in &roots {
+        println!("INFO: scanning {}", r.display());
+    }
+    let mut found: Vec<(PathBuf, Kind)> = Vec::new();
+    for r in &roots {
+        if r.is_file() {
+            if let Some(kind) = Kind::from_path(r) {
+                found.push((r.clone(), kind));
             }
-            "html" => {
-                if job_tx.send(ScanJob::Html(path)).is_err() {
-                    eprintln!("FATAL: worker pool is dead, aborting scan");
-                    break; // no point sending more, nobody will receive them
-                }
-            }
-            "txt" => {
-                if job_tx.send(ScanJob::Txt(path)).is_err() {
-                    eprintln!("FATAL: worker pool is dead, aborting scan");
-                    break; // no point sending more, nobody will receive them
-                }
-            }
-            _ => println!("(x) Skipping not scannable type {}", ext),
+        } else {
+            wrappers::recursive_read_directory(r, &mut found);
         }
     }
-    drop(job_tx); // no more jobs — lets workers exit once the queue drains
+    found.sort();
+    found.dedup();
 
-    let mut file_objects: Vec<Doc> = vec![];
-    let mut failures: Vec<ScanError> = vec![];
-    for result in results_rx {
-        match result {
-            Ok(mut docs) => file_objects.append(&mut docs),
+    let mut kept: Vec<ExtractedFile> = Vec::new();
+    let mut jobs: Vec<ScanJob> = Vec::new();
+    for (path, kind) in found {
+        let stamp = match FileStamp::of(&path) {
+            Ok(s) => s,
             Err(e) => {
-                eprintln!("ERROR: worker failed: {:?}", e);
-                failures.push(e);
+                eprintln!("WARN: cannot stat {}: {e}", path.display());
+                continue;
+            }
+        };
+        match cache.remove(&path) {
+            Some(old) if old.entry.stamp == stamp && old.entry.kind == kind => kept.push(old),
+            _ => jobs.push(ScanJob { path, kind, stamp }),
+        }
+    }
+    let removed = cache.len();
+    drop(cache);
+
+    // Biggest files first: the long jobs start early instead of one huge
+    // book being parsed alone at the very end while other cores sit idle.
+    jobs.sort_by_key(|j| std::cmp::Reverse(j.stamp.size));
+
+    let n_workers = config::workers().min(jobs.len()).max(1);
+    println!(
+        "INFO: {} file(s) unchanged, {} to parse with {} worker(s), {} removed",
+        kept.len(),
+        jobs.len(),
+        n_workers,
+        removed
+    );
+
+    let total_jobs = jobs.len();
+    let parse_started = Instant::now();
+    let (job_tx, results_rx, handles) = spawn_worker_pool(n_workers, move |job: ScanJob| {
+        let t = Instant::now();
+        wrappers::extract(&job.path, job.kind, job.stamp)
+            .map(|ex| (ex, t.elapsed()))
+            .map_err(|e| ScanError::InFile(job.path, Box::new(e)))
+    });
+
+    for job in jobs {
+        if job_tx.send(job).is_err() {
+            eprintln!("FATAL: worker pool is dead, aborting scan");
+            break;
+        }
+    }
+    drop(job_tx); // no more jobs: lets workers exit once the queue drains
+
+    let mut parsed = 0;
+    let mut failures = 0;
+    for (done, result) in results_rx.into_iter().enumerate() {
+        match result {
+            Ok((ex, took)) => {
+                println!(
+                    "[{:>width$}/{total_jobs}] {} ({} pages, {:.1}s)",
+                    done + 1,
+                    ex.entry.path.display(),
+                    ex.pages.len(),
+                    took.as_secs_f64(),
+                    width = total_jobs.to_string().len()
+                );
+                parsed += 1;
+                kept.push(ex);
+            }
+            Err(e) => {
+                eprintln!("ERROR: {e}");
+                failures += 1;
             }
         }
     }
-    if !failures.is_empty() {
-        eprintln!(
-            "WARN: {} job(s) failed during scan (see above for details)",
-            failures.len()
-        );
-    }
-
     for handle in handles {
         if let Err(panic) = handle.join() {
             eprintln!("ERROR: worker thread panicked: {:?}", panic);
         }
     }
+    let parse_time = parse_started.elapsed();
 
-    wrappers::compute_tf_idf_wrapper(file_objects)?;
+    let build_started = Instant::now();
+    let index = Index::build(roots, kept, config::workers());
+    let build_time = build_started.elapsed();
+    index.save(&index_path)?;
 
+    println!(
+        "INFO: parsed {parsed} file(s) in {:.1}s, indexed in {:.1}s",
+        parse_time.as_secs_f64(),
+        build_time.as_secs_f64()
+    );
+    println!(
+        "INFO: index has {} files, {} pages, {} distinct words -> {}",
+        index.files.len(),
+        index.pages.len(),
+        index.terms.len(),
+        index_path.display()
+    );
+    if failures > 0 {
+        eprintln!(
+            "WARN: {failures} file(s) could not be read (see errors above), they will be retried next scan"
+        );
+    }
+    println!("INFO: done in {:.1}s", started.elapsed().as_secs_f64());
     Ok(())
 }

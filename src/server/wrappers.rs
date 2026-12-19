@@ -1,65 +1,93 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::path::Path;
 
-use tiny_http::{Request, Response, StatusCode};
+use tiny_http::{Header, Request, Response, StatusCode};
 
-pub fn serve_file(request: Request, path: &str, content_type: &str) {
+// Embedded in the binary, so `serve` works from any directory.
+pub const INDEX_HTML: &str = include_str!("../../templates/index.html");
+pub const INDEX_JS: &str = include_str!("../../templates/index.js");
+
+fn header(name: &str, value: &str) -> Header {
+    Header::from_bytes(name, value).expect("static header is valid")
+}
+
+pub fn serve_static(request: Request, body: &str, content_type: &str) {
+    let _ = request
+        .respond(Response::from_string(body).with_header(header("Content-Type", content_type)));
+}
+
+pub fn status(request: Request, code: u16) {
+    let _ = request.respond(Response::empty(StatusCode::from(code)));
+}
+
+pub fn json_response<T: serde::Serialize>(request: Request, code: u16, body: &T) {
+    let json = serde_json::to_string(body).unwrap_or_else(|_| "{}".to_string());
     let _ = request.respond(
-        Response::from_file(File::open(Path::new(path)).expect("File to server not found"))
-            .with_header(
-                tiny_http::Header::from_bytes("Content-Type", content_type)
-                    .expect("Uncorrect header"),
-            ),
+        Response::from_string(json)
+            .with_status_code(code)
+            .with_header(header("Content-Type", "application/json; charset=utf-8")),
     );
 }
 
-pub fn serve_file_inline(request: Request, url: &str) -> Result<(), io::Error> {
-    // url is like "/files/some%2Fnested%2Fpath.pdf"
-    let raw_path = &url["/files/".len()..];
-    let decoded = percent_decode(raw_path);
-
-    // reject path traversal
-    if decoded.contains("..") {
-        let _ = request.respond(Response::empty(StatusCode::from(400)));
-        return Ok(());
-    }
-
-    let full_path = Path::new(&decoded);
-    let file = File::open(full_path)?;
-
-    let filename = full_path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "file".to_string());
-
-    let content_type = match std::path::Path::new(&full_path)
-        .extension()
-        .and_then(|e| e.to_str())
-    {
-        Some("pdf") => "application/pdf",
-        Some("html") => "text/html; charset=utf-8",
-        Some("txt") => "text/plain; charset=utf-8",
-        _ => "application/octet-stream",
+/// Serves a file that is part of the index. Files are addressed by their id
+/// in the index, so only indexed documents can ever be read through the
+/// server (no path traversal to ~/.ssh or similar).
+pub fn serve_file(request: Request, path: &Path) -> Result<(), io::Error> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            status(request, 404);
+            return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display())));
+        }
     };
-
+    let filename = path
+        .file_name()
+        .map(|n| n.to_string_lossy().replace('"', ""))
+        .unwrap_or_else(|| "file".to_string());
+    let content_type = match crate::index::Kind::from_path(path) {
+        Some(crate::index::Kind::Pdf) => "application/pdf",
+        Some(crate::index::Kind::Html) => "text/html; charset=utf-8",
+        Some(crate::index::Kind::Txt) => "text/plain; charset=utf-8",
+        None => "application/octet-stream",
+    };
+    let disposition = format!(
+        "inline; filename*=UTF-8''{}",
+        urlencoding::encode(&filename)
+    );
     let response = Response::from_file(file)
-        .with_header(tiny_http::Header::from_bytes("Content-Type", content_type).unwrap())
-        .with_header(
-            tiny_http::Header::from_bytes(
-                "Content-Disposition",
-                format!("inline; filename=\"{}\"", filename).as_bytes(),
-            )
-            .unwrap(),
-        )
-        .with_header(tiny_http::Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap());
-
+        .with_header(header("Content-Type", content_type))
+        .with_header(header("Content-Disposition", &disposition))
+        .with_header(header("X-Content-Type-Options", "nosniff"));
     let _ = request.respond(response);
     Ok(())
 }
 
-fn percent_decode(s: &str) -> String {
-    urlencoding::decode(s)
-        .map(|c| c.into_owned())
-        .unwrap_or_else(|_| s.to_string())
+/// Parses `a=1&q=hello+world` into a map, percent-decoding values.
+pub fn query_params(query: &str) -> HashMap<String, String> {
+    query
+        .split('&')
+        .filter_map(|kv| {
+            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+            let decode = |s: &str| {
+                let s = s.replace('+', " ");
+                urlencoding::decode(&s).map(|c| c.into_owned()).unwrap_or(s)
+            };
+            (!k.is_empty()).then(|| (decode(k), decode(v)))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_query_string() {
+        let p = query_params("q=binary+search%20tree&n=5&flag");
+        assert_eq!(p["q"], "binary search tree");
+        assert_eq!(p["n"], "5");
+        assert_eq!(p["flag"], "");
+    }
 }

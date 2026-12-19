@@ -1,11 +1,14 @@
 use crate::workers::PoolError;
-use pdf_extract::OutputError;
+use std::path::PathBuf;
 
 #[derive(Debug)]
 pub enum ScanError {
     CommandError(String),
     Io(std::io::Error),
-    PdfExtract(pdf_extract::OutputError),
+    Pdf(String),
+    Html(String),
+    /// An error while handling one specific file.
+    InFile(PathBuf, Box<ScanError>),
     LockPoisoned,
     Panicked(String),
 }
@@ -13,11 +16,6 @@ pub enum ScanError {
 impl From<std::io::Error> for ScanError {
     fn from(e: std::io::Error) -> Self {
         ScanError::Io(e)
-    }
-}
-impl From<OutputError> for ScanError {
-    fn from(e: OutputError) -> Self {
-        ScanError::PdfExtract(e)
     }
 }
 impl From<PoolError> for ScanError {
@@ -31,9 +29,11 @@ impl From<PoolError> for ScanError {
 impl std::fmt::Display for ScanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ScanError::CommandError(e) => write!(f, "Command Error: {}", e),
+            ScanError::CommandError(e) => write!(f, "{}", e),
             ScanError::Io(e) => write!(f, "IO error: {}", e),
-            ScanError::PdfExtract(e) => write!(f, "PDF extraction error: {}", e),
+            ScanError::Pdf(e) => write!(f, "PDF extraction error: {}", e),
+            ScanError::Html(e) => write!(f, "HTML extraction error: {}", e),
+            ScanError::InFile(p, e) => write!(f, "{}: {}", p.display(), e),
             ScanError::LockPoisoned => write!(f, "lock poisoned"),
             ScanError::Panicked(m) => write!(f, "worker panicked: {}", m),
         }

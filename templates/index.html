@@ -2,14 +2,66 @@
 <html lang="en">
 <head>
     <meta charset="utf-8" />
-    <title>A simple HTML document</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>searchit</title>
+    <style>
+        :root {
+            --bg: #fafaf9; --fg: #1c1917; --muted: #78716c; --line: #e7e5e4;
+            --accent: #2563eb; --mark: #fde68a; --card: #ffffff;
+        }
+        @media (prefers-color-scheme: dark) {
+            :root {
+                --bg: #161514; --fg: #e7e5e4; --muted: #a8a29e; --line: #2e2c2a;
+                --accent: #7aa2ff; --mark: #6b5310; --card: #1f1d1b;
+            }
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0; background: var(--bg); color: var(--fg);
+            font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+        }
+        main { max-width: 820px; margin: 0 auto; padding: 40px 20px 80px; }
+        h1 { font-size: 22px; margin: 0 0 16px; letter-spacing: -0.01em; }
+        form { display: flex; gap: 8px; }
+        input[type=search] {
+            flex: 1; font: inherit; padding: 10px 14px; border-radius: 8px;
+            border: 1px solid var(--line); background: var(--card); color: var(--fg);
+        }
+        input[type=search]:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+        button {
+            font: inherit; padding: 10px 18px; border-radius: 8px; border: 0;
+            background: var(--accent); color: #fff; cursor: pointer;
+        }
+        .hint { color: var(--muted); font-size: 13px; margin: 8px 2px 0; }
+        #status { color: var(--muted); font-size: 14px; margin: 24px 2px 8px; min-height: 1.5em; }
+        ol { list-style: none; padding: 0; margin: 0; }
+        li {
+            padding: 14px 16px; margin-bottom: 10px; border: 1px solid var(--line);
+            border-radius: 10px; background: var(--card);
+        }
+        .title { font-weight: 600; color: var(--accent); text-decoration: none; word-break: break-word; }
+        .title:hover { text-decoration: underline; }
+        .page {
+            font-size: 12px; font-weight: 600; color: var(--muted); border: 1px solid var(--line);
+            border-radius: 999px; padding: 1px 8px; margin-left: 6px; white-space: nowrap;
+        }
+        .path { color: var(--muted); font-size: 12px; word-break: break-all; margin-top: 2px; }
+        .snippet { margin-top: 6px; font-size: 14.5px; }
+        mark { background: var(--mark); color: inherit; border-radius: 2px; padding: 0 1px; }
+        .error { color: #dc2626; }
+    </style>
 </head>
 <body>
-    <input type="text" id="search" name="search_query" placeholder="Search..." />
-    <button type="button" onclick="sendSearch()">Search</button>
-
-    <ul id="results"></ul>
-
-    <script src="index.js"></script>
+<main>
+    <h1>searchit</h1>
+    <form id="form">
+        <input type="search" id="search" placeholder="Search your documents…" autofocus autocomplete="off" />
+        <button type="submit">Search</button>
+    </form>
+    <p class="hint">Use "quotes" for an exact phrase. Accents and plurals don't matter.</p>
+    <div id="status"></div>
+    <ol id="results"></ol>
+</main>
+<script src="index.js"></script>
 </body>
 </html>
