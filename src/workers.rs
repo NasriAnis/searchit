@@ -1,3 +1,4 @@
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -5,6 +6,9 @@ use std::thread::{self, JoinHandle};
 #[derive(Debug)]
 pub enum PoolError {
     LockPoisoned,
+    /// The job panicked (e.g. a PDF parser choking on a malformed file).
+    /// The worker survives and keeps taking jobs.
+    Panicked(String),
 }
 
 // J = Job. The type of work item you feed in.
@@ -53,7 +57,18 @@ where
 
                 match job {
                     Ok(job) => {
-                        let result = process(job);
+                        // A panic inside one job must not take the worker
+                        // down with it, or the pool silently shrinks and the
+                        // job's result is lost.
+                        let result = panic::catch_unwind(AssertUnwindSafe(|| process(job)))
+                            .unwrap_or_else(|payload| {
+                                let msg = payload
+                                    .downcast_ref::<&str>()
+                                    .map(|s| s.to_string())
+                                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                                    .unwrap_or_else(|| "unknown panic".to_string());
+                                Err(E::from(PoolError::Panicked(msg)))
+                            });
                         if out_tx.send(result).is_err() {
                             break; // caller dropped the receiver, nobody's listening
                         }

@@ -7,6 +7,7 @@ pub enum ScanError {
     Io(std::io::Error),
     PdfExtract(pdf_extract::OutputError),
     LockPoisoned,
+    Panicked(String),
 }
 
 impl From<std::io::Error> for ScanError {
@@ -23,6 +24,7 @@ impl From<PoolError> for ScanError {
     fn from(e: PoolError) -> Self {
         match e {
             PoolError::LockPoisoned => ScanError::LockPoisoned,
+            PoolError::Panicked(msg) => ScanError::Panicked(msg),
         }
     }
 }
@@ -33,6 +35,7 @@ impl std::fmt::Display for ScanError {
             ScanError::Io(e) => write!(f, "IO error: {}", e),
             ScanError::PdfExtract(e) => write!(f, "PDF extraction error: {}", e),
             ScanError::LockPoisoned => write!(f, "lock poisoned"),
+            ScanError::Panicked(m) => write!(f, "worker panicked: {}", m),
         }
     }
 }
