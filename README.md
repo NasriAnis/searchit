@@ -1,30 +1,43 @@
 # Welcome to searchit
-searchit is a local search engine for locally stored documentation and files. This tool help get relevant information depending on your search query using the `tf-idf` Algorithm.
-
-Documentations about `tf-idf` can be found there: [tf-idf](https://en.wikipedia.org/wiki/Tf%E2%80%93idf)
-
-# Note
-This project is still in development.
+searchit is a local search engine for your documents (PDF, HTML, TXT, Markdown). Type a query and it tells you which file **and which page** to open, with a snippet showing the match.
 
 # Usage
 
-### 1- Building the project
+### 1- Build
 ```
 cargo build --release
 ```
+Optional but recommended: install poppler (`pdftotext`). searchit uses it when available. It is about 10x faster than the built-in PDF parser and reads many PDFs that the built-in parser rejects.
 
-### 2- Scan your local files (only pickup pdfs for now)
+### 2- Index your folders
 ```
-cargo run --release -- scan <path>
+searchit scan ~/Books ~/Downloads     # index these folders
+searchit scan                         # re-sync the same folders later
+```
+Re-syncing only parses new or modified files, and files you deleted are dropped from the index.
+
+### 3- Search in the terminal
+```
+searchit search binary search tree
+searchit search -n 20 "virtual memory" paging
 ```
 
-### 3- Search locally via the terminal
+### 4- Or use the web UI
 ```
-cargo run --release -- search <query>
+searchit serve        # http://127.0.0.1:8000
 ```
+The server keeps the index in memory and reloads it automatically after a `scan`.
 
-### 4- Serve the webui
-```
-cargo run --release -- serve
-```
+The index is stored in `~/.local/share/searchit/index.bin`. Set `SEARCHIT_DB=/some/file` to change that.
 
+# How search works
+- **Tokenizing:** text is split on anything that isn't a letter or digit, lowercased, with accents removed and ligatures expanded. So `Généralités` matches `generalites` and the `ﬁ` glyph in PDFs becomes `fi`. Words hyphenated across lines are joined back together.
+- **Ranking:** [BM25](https://en.wikipedia.org/wiki/Okapi_BM25), the standard refinement of [tf-idf](https://en.wikipedia.org/wiki/Tf%E2%80%93idf). Repeating a word many times only helps up to a point, and page length is normalized gently. That way a 3-word "Table of contents" page can't outrank a real page of content.
+- On top of BM25:
+  - pages containing **all** query words rank higher,
+  - query words that appear **next to each other**, in order, boost the page,
+  - table-of-contents pages are down-ranked,
+  - `oscillation` also matches `oscillations`, `table` also matches `tables`, and so on, at a lower weight than an exact match,
+  - `"quoted phrases"` must appear exactly.
+
+The tuning constants are in `src/config.rs`.
