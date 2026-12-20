@@ -5,7 +5,9 @@
 //!   files on the next scan),
 //! - the text of every page (used for snippets and for re-indexing without
 //!   re-parsing the PDF),
-//! - an inverted index: term -> list of (page, term frequency).
+//! - an inverted index: term -> list of (page, term frequency),
+//! - chapter and section units (page ranges, see `structure.rs`), so search
+//!   can rank whole chapters/sections instead of single pages.
 //!
 //! Scores are computed at query time (BM25), so nothing in here depends on the
 //! size of the collection and adding a file never requires recomputing
@@ -18,9 +20,10 @@ use std::io::{self, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::thread;
 
+use crate::structure::{self, Heading, Level, Units};
 use crate::token;
 
-const INDEX_VERSION: u32 = 2;
+const INDEX_VERSION: u32 = 3;
 
 /// What one indexing thread produces: page lengths and term -> postings.
 type PartialIndex = (Vec<u32>, HashMap<String, Vec<Posting>>);
@@ -79,6 +82,8 @@ pub struct FileEntry {
     pub path: PathBuf,
     pub kind: Kind,
     pub stamp: FileStamp,
+    /// Chapters and sections found at scan time (outline or text).
+    pub headings: Vec<Heading>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -117,6 +122,8 @@ pub struct Index {
     /// postings[i] belongs to terms[i], sorted by page.
     pub postings: Vec<Vec<Posting>>,
     pub avg_page_len: f64,
+    pub chapters: Units,
+    pub sections: Units,
 }
 
 impl Index {
@@ -251,6 +258,9 @@ impl Index {
             total as f64 / pages.len() as f64
         };
 
+        let chapters = structure::build_units(&files, &pages, Level::Chapter);
+        let sections = structure::build_units(&files, &pages, Level::Section);
+
         Index {
             version: INDEX_VERSION,
             roots,
@@ -259,6 +269,8 @@ impl Index {
             terms,
             postings,
             avg_page_len,
+            chapters,
+            sections,
         }
     }
 
@@ -290,6 +302,7 @@ mod tests {
                     size: 0,
                     mtime_ns: 0,
                 },
+                headings: vec![],
             },
             pages: pages
                 .iter()

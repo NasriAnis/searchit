@@ -77,6 +77,8 @@ pub fn count_individual_token(tokens: Vec<String>) -> HashMap<String, u32> {
 /// Cleans text coming out of a PDF before it is stored:
 /// - joins words split across lines with a hyphen ("informa-\ntion")
 /// - collapses all whitespace runs into a single space
+/// - turns control characters (NUL, escape sequences, …) into spaces, so
+///   they never reach a terminal or the web UI
 pub fn clean_extracted_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
@@ -97,7 +99,7 @@ pub fn clean_extracted_text(text: &str) -> String {
                 continue;
             }
         }
-        if c.is_whitespace() {
+        if c.is_whitespace() || c.is_control() {
             pending_space = !out.is_empty();
         } else {
             if pending_space {
@@ -154,6 +156,11 @@ mod tests {
         assert_eq!(counts["hello"], 2);
         assert_eq!(counts["how"], 1);
         assert_eq!(counts.len(), 5);
+    }
+
+    #[test]
+    fn clean_text_drops_control_characters() {
+        assert_eq!(clean_extracted_text("a\0\0b \u{1b}[2Jc"), "a b [2Jc");
     }
 
     #[test]

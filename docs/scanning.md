@@ -39,12 +39,58 @@ Files that fail to parse are reported but not stored, so the next scan retries t
 
 **Why `pdftotext`?** On a 22-PDF test set it took 5s against 57s for `pdf-extract`, and it read 6 PDFs that `pdf-extract` rejected with `InvalidTrailer`. It's poppler's command-line tool: it only extracts text, runs no PDF JavaScript and touches no network. It runs as a separate process, so a crash on one file only fails that file. `pdf-extract` panics on some malformed files, and those panics are caught and turned into errors.
 
+PDFs also get their **chapters and sections** at this point, see [below](#chapters-and-sections).
+
 Every page then goes through `token::clean_extracted_text`:
 
 - **rejoins hyphenated words**: `informa-⏎tion` becomes `information`, when there's a lowercase letter before the hyphen and after the line break,
-- **collapses whitespace** to single spaces, which makes the stored text smaller and snippets cleaner.
+- **collapses whitespace** to single spaces, which makes the stored text smaller and snippets cleaner,
+- **turns control characters into spaces** (NUL bytes, terminal escape sequences), so they never reach the terminal or the web UI.
 
 Empty pages (scanned images with no text layer) are dropped. Page numbers stay correct because each page keeps its own number.
+
+## Chapters and sections
+
+Code: [`src/structure.rs`](../src/structure.rs). Each PDF gets a list of headings (`level`: chapter or section, `title`, start `page`), stored in its `FileEntry`. HTML/TXT/MD files are a single page, so they get none.
+
+### 1. From the PDF outline (bookmarks)
+
+If `qpdf` is installed, `qpdf --json=2 --json-key=outlines` returns every bookmark with its depth and 1-based target page. lopdf's `get_toc()` isn't used because it merges bookmarks with the same title, such as the "Summary" of every chapter. Real outlines are messy, so `outline_to_headings` cleans them up:
+
+| Problem | Example | Rule |
+|---|---|---|
+| Bookmark with no target (a folder) | | takes the page of its first child |
+| Presentation exports | `Slide 1`, `Slide 2`, … | dropped when at least half of the entries look like that |
+| Single root wrapping everything | the book title | removed, repeatedly, until the top level has several entries |
+| Parts above chapters | `I Basic techniques` > `Introduction` | a "Part" entry (`Part`, `Partie`, or a roman numeral + words) with children: its children are chapters, and the part keeps its own short unit |
+| "Chapter N" stored next to its own sections | csbu: `Chapter 1`, `1. Everything is a file!`, `2. …` | if at least 2 top-level entries start with `Chapter`/`Chapitre`, only those, front/back matter (`Preface`, `Index`, `Appendix`, …) and parts are chapters; the rest become sections |
+
+Sections are then the flat entries that follow a chapter (the csbu case), or otherwise the chapter's direct children. If nothing useful remains, the outline is ignored.
+
+### 2. From the text
+
+When there is no usable outline (course handouts, TD sheets, slide exports), `headings_from_text` scans the raw page lines, before whitespace is collapsed:
+
+- **chapter** lines start with `Chapitre`, `Chapter` or `Chap` followed by a number or roman numeral: `CHAPITRE 2`, `Chap.2 : Oscillations libres`.
+- **section** lines start with `Exercice`/`Exercise`, `Problème`/`Problem`, `Partie`/`Part`, `Section` or `Leçon`/`Lesson`, followed by a number, optionally with `N°`: `Exercice N° 3`.
+- lines over 100 characters and table-of-contents pages are skipped.
+- **running headers** (the same heading repeated on every slide) only count once. Synonyms share a key, so `CHAPITRE 2` and `Chap.2:` are the same chapter.
+- a bare heading like `Chapitre 1` borrows the next line as its title, unless that line is a heading itself.
+
+Exercises that only exist as images have no text, so they can't be detected.
+
+### 3. Into units (at index time)
+
+`build_units` turns each file's headings into **units**: contiguous page ranges that cover every page exactly once.
+
+- **chapter units**: one per chapter heading. Pages before the first one form a "Front matter" unit.
+- **section units**: one per chapter *or* section heading, titled `Chapter › Section`.
+- boundaries on the same page are merged (`Exercice 1 · Exercice 2`).
+- a file without headings is one unit with an empty title ("Whole document").
+
+Use `searchit structure <part of a file name>` to print the units detected for indexed files.
+
+**Heading detection only runs when a file is parsed.** Unchanged files keep the headings from their previous scan, so after changing the detection rules, bump `INDEX_VERSION` in `index.rs` to force a full re-parse.
 
 ## The worker pool
 
@@ -84,3 +130,4 @@ Almost all of a full scan is PDF parsing. A re-sync with no changes only rebuild
 - Scanned PDFs without a text layer produce no text (no OCR).
 - Files that fail are retried on every scan.
 - There is no per-file timeout, so a PDF that makes `pdftotext` hang stalls the scan.
+- Chapter/section detection depends on bookmarks or recognizable heading words. Slides without bookmarks or "Chapitre" headings end up as one whole-document unit.

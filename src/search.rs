@@ -19,10 +19,12 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::config::{
-    BM25_B, BM25_K1, CANDIDATES_FOR_RERANK, PREFIX_MATCH_WEIGHT, PREFIX_MAX_EXTRA_CHARS,
-    PREFIX_MIN_LEN, PROXIMITY_WEIGHT, SNIPPET_TOKENS, TOC_PENALTY,
+    BM25_B, BM25_K1, CANDIDATES_FOR_RERANK, PAGES_PER_UNIT_FOR_RERANK, PREFIX_MATCH_WEIGHT,
+    PREFIX_MAX_EXTRA_CHARS, PREFIX_MIN_LEN, PROXIMITY_WEIGHT, SNIPPET_TOKENS, TOC_PENALTY,
+    UNIT_CANDIDATES_FOR_RERANK,
 };
-use crate::index::Index;
+use crate::index::{FileEntry, Index};
+use crate::structure;
 use crate::token;
 
 #[derive(Debug, Default, PartialEq)]
@@ -63,18 +65,53 @@ pub struct Fragment {
     pub hit: bool,
 }
 
+/// What one result is: a page, a section or a chapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scope {
+    #[default]
+    Page,
+    Section,
+    Chapter,
+}
+
+impl Scope {
+    pub fn parse(s: &str) -> Option<Scope> {
+        match s.to_ascii_lowercase().as_str() {
+            "page" | "pages" | "p" => Some(Scope::Page),
+            "section" | "sections" | "s" => Some(Scope::Section),
+            "chapter" | "chapters" | "c" => Some(Scope::Chapter),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Scope::Page => "page",
+            Scope::Section => "section",
+            Scope::Chapter => "chapter",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Hit {
-    pub page: u32,
+    /// Page id for `Scope::Page`, otherwise the unit id in
+    /// `Index::sections` / `Index::chapters`.
+    pub unit: u32,
+    /// Page id of the best matching page inside the unit (= `unit` for pages).
+    pub best_page: u32,
     pub score: f64,
+    /// Snippet taken from `best_page`.
     pub snippet: Vec<Fragment>,
+    /// How many pages of the unit match at least one query term.
+    pub matched_pages: u32,
 }
 
 #[derive(Debug, Default)]
 pub struct SearchOutput {
     pub hits: Vec<Hit>,
-    /// Number of pages that matched at least one term.
-    pub matched_pages: usize,
+    /// Number of units (pages, sections or chapters) matching at least one term.
+    pub matched: usize,
 }
 
 pub fn idf(n_pages: f64, df: f64) -> f64 {
@@ -117,93 +154,226 @@ fn expand(index: &Index, query: &Query) -> Vec<Vec<(usize, f64)>> {
         .collect()
 }
 
-pub fn search(index: &Index, input: &str, limit: usize) -> SearchOutput {
-    let query = Query::parse(input);
-    if query.terms.is_empty() || index.pages.is_empty() {
-        return SearchOutput::default();
-    }
-    let expansions = expand(index, &query);
-    let n = index.pages.len() as f64;
-    let avg = index.avg_page_len;
+/// score and number of distinct query terms matched, per page or unit
+type Acc = HashMap<u32, (f64, u32)>;
 
-    // page -> (bm25 sum, number of distinct query terms matched)
-    let mut acc: HashMap<u32, (f64, u32)> = HashMap::new();
-    let mut active_terms = 0u32;
-    for exps in &expansions {
-        if exps.is_empty() {
-            continue; // typo / unknown word: don't let it zero out every page
-        }
-        active_terms += 1;
-        // best contribution of this query term on each page
+/// BM25 over one level: `unit_of` maps a page to its unit, `unit_len` gives
+/// a unit's length. For pages both are the identity / page length.
+fn bm25_level(
+    index: &Index,
+    expansions: &[Vec<(usize, f64)>],
+    n_units: usize,
+    avg_len: f64,
+    unit_of: impl Fn(u32) -> u32,
+    unit_len: impl Fn(u32) -> f64,
+) -> Acc {
+    let n = n_units as f64;
+    let mut acc: Acc = HashMap::new();
+    for exps in expansions {
+        // best contribution of this query term in each unit
         let mut best: HashMap<u32, f64> = HashMap::new();
         for &(tid, weight) in exps {
-            let postings = &index.postings[tid];
-            let w = weight * idf(n, postings.len() as f64);
-            for p in postings {
-                let len = index.pages[p.page as usize].len as f64;
-                let s = w * bm25_tf(p.tf as f64, len, avg);
-                let e = best.entry(p.page).or_insert(0.0);
+            // a unit's tf is the sum over its pages
+            let mut tf: HashMap<u32, u32> = HashMap::new();
+            for p in &index.postings[tid] {
+                *tf.entry(unit_of(p.page)).or_insert(0) += p.tf;
+            }
+            let w = weight * idf(n, tf.len() as f64);
+            for (u, tf) in tf {
+                let s = w * bm25_tf(tf as f64, unit_len(u), avg_len);
+                let e = best.entry(u).or_insert(0.0);
                 if s > *e {
                     *e = s;
                 }
             }
         }
-        for (page, s) in best {
-            let e = acc.entry(page).or_insert((0.0, 0));
+        for (u, s) in best {
+            let e = acc.entry(u).or_insert((0.0, 0));
             e.0 += s;
             e.1 += 1;
         }
     }
-    if active_terms == 0 {
+    acc
+}
+
+/// Pages containing all query words beat pages repeating one of them.
+fn with_coverage(acc: &Acc, active_terms: u32) -> Vec<(u32, f64)> {
+    acc.iter()
+        .map(|(&u, &(s, matched))| {
+            let coverage = matched as f64 / active_terms as f64;
+            (u, s * coverage * coverage)
+        })
+        .collect()
+}
+
+pub fn search(index: &Index, input: &str, limit: usize, scope: Scope) -> SearchOutput {
+    let query = Query::parse(input);
+    if query.terms.is_empty() || index.pages.is_empty() {
         return SearchOutput::default();
     }
-
-    let mut scored: Vec<(u32, f64)> = acc
-        .into_iter()
-        .map(|(page, (s, matched))| {
-            let coverage = matched as f64 / active_terms as f64;
-            (page, s * coverage * coverage)
-        })
+    // one entry per query term, aligned with `query.terms`
+    let all_expansions = expand(index, &query);
+    let expansions: Vec<Vec<(usize, f64)>> = all_expansions
+        .iter()
+        .filter(|e| !e.is_empty()) // typo / unknown word: don't let it zero out every page
+        .cloned()
         .collect();
-    let matched_pages = scored.len();
-    sort_desc(&mut scored);
-    scored.truncate(CANDIDATES_FOR_RERANK.max(limit));
+    if expansions.is_empty() {
+        return SearchOutput::default();
+    }
+    let active_terms = expansions.len() as u32;
 
-    // Re-rank the best candidates by looking at the actual text: phrases and
-    // proximity need word positions, which the index does not store.
-    let matcher = TermMatcher::new(index, &query, &expansions);
-    let mut hits: Vec<Hit> = Vec::with_capacity(scored.len());
-    for (page, score) in scored {
-        let text = &index.pages[page as usize].text;
-        let toks = matcher.tokens(text);
-        let seq: Vec<&str> = toks.iter().map(|t| t.norm.as_str()).collect();
+    // Page-level scores are always needed: in page mode they are the result,
+    // otherwise they pick the best page (snippet, link) inside a unit.
+    let page_acc = bm25_level(
+        index,
+        &expansions,
+        index.pages.len(),
+        index.avg_page_len,
+        |p| p,
+        |p| index.pages[p as usize].len as f64,
+    );
+    let page_scores: HashMap<u32, f64> =
+        with_coverage(&page_acc, active_terms).into_iter().collect();
 
-        if !query.phrases.iter().all(|ph| contains_phrase(&seq, ph)) {
-            continue;
+    let units = match scope {
+        Scope::Page => None,
+        Scope::Section => Some(&index.sections),
+        Scope::Chapter => Some(&index.chapters),
+    };
+    let mut scored = match units {
+        None => page_scores.iter().map(|(&p, &s)| (p, s)).collect(),
+        Some(units) => {
+            let acc = bm25_level(
+                index,
+                &expansions,
+                units.units.len(),
+                units.avg_len,
+                |p| units.page_to_unit[p as usize],
+                |u| units.units[u as usize].len as f64,
+            );
+            with_coverage(&acc, active_terms)
         }
-        let bonus = 1.0 + PROXIMITY_WEIGHT * proximity(&toks, query.sequence.len());
-        let penalty = if looks_like_toc(text) {
-            TOC_PENALTY
-        } else {
-            1.0
-        };
+    };
+    let matched = scored.len();
+    sort_desc(&mut scored);
+    let (candidates, pages_per_unit) = match units {
+        None => (CANDIDATES_FOR_RERANK, 1),
+        Some(_) => (UNIT_CANDIDATES_FOR_RERANK, PAGES_PER_UNIT_FOR_RERANK),
+    };
+    scored.truncate(candidates.max(limit));
+
+    // Matching pages of each candidate unit, best first.
+    let slot: HashMap<u32, usize> = scored
+        .iter()
+        .enumerate()
+        .map(|(i, &(u, _))| (u, i))
+        .collect();
+    let mut unit_pages: Vec<Vec<(u32, f64)>> = vec![Vec::new(); scored.len()];
+    for (&p, &s) in &page_scores {
+        let u = units.map_or(p, |units| units.page_to_unit[p as usize]);
+        if let Some(&i) = slot.get(&u) {
+            unit_pages[i].push((p, s));
+        }
+    }
+
+    // Re-rank by looking at the actual text of the best pages: phrases and
+    // proximity need word positions, which the index does not store.
+    let matcher = TermMatcher::new(index, &query, &all_expansions);
+    let mut hits: Vec<Hit> = Vec::with_capacity(scored.len());
+    for ((unit, score), mut pages) in scored.into_iter().zip(unit_pages) {
+        let matched_pages = pages.len() as u32;
+        sort_desc(&mut pages);
+        let mut best: Option<(u32, f64)> = None;
+        let mut best_proximity: f64 = 0.0;
+        let mut all_toc = true;
+        for &(page, page_score) in pages.iter().take(pages_per_unit) {
+            let text = &index.pages[page as usize].text;
+            let toks = matcher.tokens(text);
+            let seq: Vec<&str> = toks.iter().map(|t| t.norm.as_str()).collect();
+            if !query.phrases.iter().all(|ph| contains_phrase(&seq, ph)) {
+                continue;
+            }
+            let prox = proximity(&toks, query.sequence.len());
+            let toc = looks_like_toc(text) || in_pointer_chapter(index, page);
+            all_toc &= toc;
+            best_proximity = best_proximity.max(prox);
+            let adjusted =
+                page_score * (1.0 + PROXIMITY_WEIGHT * prox) * if toc { TOC_PENALTY } else { 1.0 };
+            if best.is_none_or(|(_, s)| adjusted > s) {
+                best = Some((page, adjusted));
+            }
+        }
+        // no examined page contains the required phrases
+        let Some((best_page, _)) = best else { continue };
+        let penalty = if all_toc { TOC_PENALTY } else { 1.0 };
         hits.push(Hit {
-            page,
-            score: score * bonus * penalty,
+            unit,
+            best_page,
+            score: score * (1.0 + PROXIMITY_WEIGHT * best_proximity) * penalty,
             snippet: Vec::new(),
+            matched_pages,
         });
     }
-    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.unit.cmp(&b.unit)));
     hits.truncate(limit);
 
     for h in &mut hits {
-        let text = &index.pages[h.page as usize].text;
+        let text = &index.pages[h.best_page as usize].text;
         h.snippet = snippet(text, &matcher.tokens(text), SNIPPET_TOKENS);
     }
 
-    SearchOutput {
-        hits,
-        matched_pages,
+    SearchOutput { hits, matched }
+}
+
+/// Where a hit is, in human terms.
+pub struct Located<'a> {
+    pub file_id: u32,
+    pub file: &'a FileEntry,
+    /// Chapter/section title; empty for page results and for whole
+    /// documents without detected structure.
+    pub title: &'a str,
+    /// 1-based page numbers.
+    pub first_page: u32,
+    pub last_page: u32,
+    pub best_page: u32,
+}
+
+impl Located<'_> {
+    pub fn file_name(&self) -> String {
+        self.file
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+}
+
+pub fn locate<'a>(index: &'a Index, scope: Scope, hit: &Hit) -> Located<'a> {
+    let best = &index.pages[hit.best_page as usize];
+    let (title, first, last) = match scope {
+        Scope::Page => ("", best.number, best.number),
+        Scope::Section | Scope::Chapter => {
+            let units = if scope == Scope::Section {
+                &index.sections
+            } else {
+                &index.chapters
+            };
+            let u = &units.units[hit.unit as usize];
+            (
+                u.title.as_str(),
+                index.pages[u.first_page as usize].number,
+                index.pages[u.last_page as usize].number,
+            )
+        }
+    };
+    Located {
+        file_id: best.file,
+        file: &index.files[best.file as usize],
+        title,
+        first_page: first,
+        last_page: last,
+        best_page: best.number,
     }
 }
 
@@ -269,6 +439,14 @@ fn contains_phrase(seq: &[&str], phrase: &[String]) -> bool {
         || seq
             .windows(phrase.len())
             .any(|w| w.iter().zip(phrase).all(|(a, b)| *a == b))
+}
+
+/// True if the page belongs to a chapter like "Index" or "Contents".
+fn in_pointer_chapter(index: &Index, page: u32) -> bool {
+    let ch = &index.chapters;
+    ch.page_to_unit
+        .get(page as usize)
+        .is_some_and(|&u| structure::is_pointer_title(&ch.units[u as usize].title))
 }
 
 /// Tables of contents (and similar index pages) contain every keyword of
@@ -379,6 +557,7 @@ mod tests {
                     size: 0,
                     mtime_ns: 0,
                 },
+                headings: vec![],
             },
             pages: pages
                 .iter()
@@ -425,8 +604,8 @@ mod tests {
             filler(80)
         );
         let idx = index_of(&["table of contents", &real, &filler(50)]);
-        let out = search(&idx, "virtual memory page table", 10);
-        assert_eq!(out.hits[0].page, 1);
+        let out = search(&idx, "virtual memory page table", 10, Scope::Page);
+        assert_eq!(out.hits[0].unit, 1);
     }
 
     #[test]
@@ -436,14 +615,14 @@ mod tests {
             &format!("a binary search tree is a tree {}", filler(20)),
             &filler(30),
         ]);
-        let out = search(&idx, "binary search tree", 10);
-        assert_eq!(out.hits[0].page, 1);
+        let out = search(&idx, "binary search tree", 10, Scope::Page);
+        assert_eq!(out.hits[0].unit, 1);
     }
 
     #[test]
     fn prefix_and_accents() {
         let idx = index_of(&["Généralités sur les oscillations", "rien", "autre chose"]);
-        let out = search(&idx, "generalite oscillation", 10);
+        let out = search(&idx, "generalite oscillation", 10, Scope::Page);
         assert_eq!(out.hits.len(), 1);
         let hits: Vec<_> = out.hits[0]
             .snippet
@@ -457,9 +636,9 @@ mod tests {
     #[test]
     fn quoted_phrase_is_required() {
         let idx = index_of(&["memory is virtual", "virtual memory here", "nothing"]);
-        let out = search(&idx, "\"virtual memory\"", 10);
+        let out = search(&idx, "\"virtual memory\"", 10, Scope::Page);
         assert_eq!(out.hits.len(), 1);
-        assert_eq!(out.hits[0].page, 1);
+        assert_eq!(out.hits[0].unit, 1);
     }
 
     #[test]
@@ -472,22 +651,128 @@ mod tests {
         let body = format!("a page table maps virtual memory addresses {}", filler(40));
         let idx = index_of(&[toc, &body, &filler(30)]);
         assert_eq!(
-            search(&idx, "virtual memory page table", 10).hits[0].page,
+            search(&idx, "virtual memory page table", 10, Scope::Page).hits[0].unit,
             1
         );
+    }
+
+    fn book(pages: &[&str], headings: Vec<crate::structure::Heading>) -> Index {
+        let ex = ExtractedFile {
+            entry: FileEntry {
+                path: PathBuf::from("book.pdf"),
+                kind: Kind::Pdf,
+                stamp: FileStamp {
+                    size: 0,
+                    mtime_ns: 0,
+                },
+                headings,
+            },
+            pages: pages
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (i as u32 + 1, t.to_string()))
+                .collect(),
+        };
+        Index::build(vec![], vec![ex], 2)
+    }
+
+    fn heading(
+        level: crate::structure::Level,
+        title: &str,
+        page: u32,
+    ) -> crate::structure::Heading {
+        crate::structure::Heading {
+            level,
+            title: title.to_string(),
+            page,
+        }
+    }
+
+    #[test]
+    fn chapter_scope_ranks_whole_chapters() {
+        use crate::structure::Level::{Chapter, Section};
+        let pages = [
+            // chapter "Memory": the topic over three pages
+            format!("paging and memory {}", filler(40)),
+            format!("virtual memory memory pages {}", filler(40)),
+            format!("memory allocation {}", filler(40)),
+            // chapter "Disks": a single passing mention
+            format!("disks are slow unlike memory {}", filler(40)),
+            filler(45),
+            filler(45),
+        ];
+        let refs: Vec<&str> = pages.iter().map(String::as_str).collect();
+        let idx = book(
+            &refs,
+            vec![
+                heading(Chapter, "Memory", 1),
+                heading(Section, "Virtual", 2),
+                heading(Chapter, "Disks", 4),
+            ],
+        );
+
+        let out = search(&idx, "memory", 10, Scope::Chapter);
+        assert_eq!(out.matched, 2);
+        let top = &out.hits[0];
+        let loc = locate(&idx, Scope::Chapter, top);
+        assert_eq!(loc.title, "Memory");
+        assert_eq!((loc.first_page, loc.last_page), (1, 3));
+        assert_eq!(top.matched_pages, 3);
+        assert_eq!(loc.best_page, 2, "the page mentioning memory twice");
+        assert!(top.snippet.iter().any(|f| f.hit));
+
+        let out = search(&idx, "memory", 10, Scope::Section);
+        let titles: Vec<_> = out
+            .hits
+            .iter()
+            .map(|h| locate(&idx, Scope::Section, h).title)
+            .collect();
+        assert_eq!(titles[0], "Memory › Virtual");
+        assert_eq!(titles.len(), 3);
+    }
+
+    #[test]
+    fn phrase_filter_applies_to_units() {
+        use crate::structure::Level::Chapter;
+        let idx = book(
+            &[
+                "memory is virtual",
+                "nothing here",
+                "virtual memory",
+                "more",
+            ],
+            vec![heading(Chapter, "A", 1), heading(Chapter, "B", 3)],
+        );
+        let out = search(&idx, "\"virtual memory\"", 10, Scope::Chapter);
+        assert_eq!(out.hits.len(), 1);
+        assert_eq!(locate(&idx, Scope::Chapter, &out.hits[0]).title, "B");
+    }
+
+    #[test]
+    fn index_chapter_pages_are_penalised() {
+        use crate::structure::Level::Chapter;
+        let idx = book(
+            &[
+                &format!("b-tree splits happen when a node is full {}", filler(40)),
+                "b-tree, 12 split, 12 node, 12 b-tree split, 13",
+            ],
+            vec![heading(Chapter, "B-Trees", 1), heading(Chapter, "Index", 2)],
+        );
+        let out = search(&idx, "b-tree node split", 10, Scope::Page);
+        assert_eq!(out.hits[0].unit, 0);
     }
 
     #[test]
     fn unknown_word_does_not_kill_results() {
         let idx = index_of(&["linked list", "array", "hash"]);
-        assert_eq!(search(&idx, "linked xqzzyw", 10).hits.len(), 1);
+        assert_eq!(search(&idx, "linked xqzzyw", 10, Scope::Page).hits.len(), 1);
     }
 
     #[test]
     fn snippet_is_centered_on_hits() {
         let text = format!("{} needle here {}", filler(100), filler(100));
         let idx = index_of(&[&text, "x", "y"]);
-        let out = search(&idx, "needle", 10);
+        let out = search(&idx, "needle", 10, Scope::Page);
         let snip = &out.hits[0].snippet;
         assert!(snip.iter().any(|f| f.hit && f.text == "needle"));
         assert!(snip.first().unwrap().text.starts_with('…'));

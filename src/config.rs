@@ -16,6 +16,10 @@ pub const PREFIX_MAX_EXTRA_CHARS: usize = 3;
 pub const PREFIX_MATCH_WEIGHT: f64 = 0.7;
 /// How many top pages get re-ranked for phrases / proximity.
 pub const CANDIDATES_FOR_RERANK: usize = 200;
+/// Same, for section/chapter search (each unit spans several pages).
+pub const UNIT_CANDIDATES_FOR_RERANK: usize = 60;
+/// Best-matching pages of a section/chapter looked at when re-ranking it.
+pub const PAGES_PER_UNIT_FOR_RERANK: usize = 5;
 /// Score multiplier when query words appear next to each other, in order:
 /// x(1 + weight) when every consecutive pair is found.
 pub const PROXIMITY_WEIGHT: f64 = 1.0;

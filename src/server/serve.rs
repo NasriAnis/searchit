@@ -5,7 +5,7 @@ use tiny_http::{Method, Request, Server};
 
 use crate::config::{self, SERVING_IP_PORT, TOP_RESULTS};
 use crate::index::Index;
-use crate::search::{self, Fragment};
+use crate::search::{self, Fragment, Scope};
 use crate::server::wrappers::{self, json_response, query_params};
 
 #[derive(serde::Serialize)]
@@ -13,8 +13,15 @@ struct SearchResult<'a> {
     file_id: u32,
     name: String,
     path: String,
-    page: u32,
     kind: &'a str,
+    /// Chapter/section title ("" for pages and unstructured documents).
+    title: &'a str,
+    /// Best matching page (1-based); the snippet comes from it.
+    page: u32,
+    /// Page range covered by the result (equal to `page` in page scope).
+    page_start: u32,
+    page_end: u32,
+    matched_pages: u32,
     score: f64,
     snippet: Vec<Fragment>,
 }
@@ -22,7 +29,9 @@ struct SearchResult<'a> {
 #[derive(serde::Serialize)]
 struct SearchResponse<'a> {
     query: &'a str,
-    matched_pages: usize,
+    scope: &'static str,
+    /// Number of matching pages / sections / chapters.
+    matched: usize,
     took_ms: f64,
     results: Vec<SearchResult<'a>>,
 }
@@ -120,6 +129,10 @@ fn handle_search(request: Request, query: &str, state: &mut State) {
         .and_then(|n| n.parse().ok())
         .unwrap_or(TOP_RESULTS)
         .min(200);
+    let scope = params
+        .get("scope")
+        .and_then(|s| Scope::parse(s))
+        .unwrap_or_default();
 
     let index = match state.current() {
         Ok(i) => i,
@@ -130,29 +143,29 @@ fn handle_search(request: Request, query: &str, state: &mut State) {
     };
 
     let t = Instant::now();
-    let out = search::search(index, q, limit);
+    let out = search::search(index, q, limit, scope);
     let took_ms = t.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "SEARCH: {q:?} -> {} pages in {took_ms:.1}ms",
-        out.matched_pages
+        "SEARCH: {q:?} by {} -> {} matches in {took_ms:.1}ms",
+        scope.as_str(),
+        out.matched
     );
 
     let results = out
         .hits
         .into_iter()
         .map(|hit| {
-            let page = &index.pages[hit.page as usize];
-            let file = &index.files[page.file as usize];
+            let loc = search::locate(index, scope, &hit);
             SearchResult {
-                file_id: page.file,
-                name: file
-                    .path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                path: file.path.display().to_string(),
-                page: page.number,
-                kind: file.kind.as_str(),
+                file_id: loc.file_id,
+                name: loc.file_name(),
+                path: loc.file.path.display().to_string(),
+                kind: loc.file.kind.as_str(),
+                title: loc.title,
+                page: loc.best_page,
+                page_start: loc.first_page,
+                page_end: loc.last_page,
+                matched_pages: hit.matched_pages,
                 score: hit.score,
                 snippet: hit.snippet,
             }
@@ -164,7 +177,8 @@ fn handle_search(request: Request, query: &str, state: &mut State) {
         200,
         &SearchResponse {
             query: q,
-            matched_pages: out.matched_pages,
+            scope: scope.as_str(),
+            matched: out.matched,
             took_ms,
             results,
         },
