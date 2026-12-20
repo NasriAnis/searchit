@@ -41,3 +41,6 @@ The index is stored in `~/.local/share/searchit/index.bin`. Set `SEARCHIT_DB=/so
   - `"quoted phrases"` must appear exactly.
 
 The tuning constants are in `src/config.rs`.
+
+# Documentation
+See [`docs/`](docs/README.md) for how everything works and is laid out: architecture, scanning, index format, ranking and the server API.
