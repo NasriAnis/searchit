@@ -1,6 +1,9 @@
 # Welcome to searchit
 searchit is a local search engine for your documents (PDF, HTML, TXT, Markdown). Type a query and it tells you which file **and which page** to open, with a snippet showing the match.
 
+# Disclaimer
+I started building this project completely by hand, then after some times I stopped maintaining so i decided to just dump everything and get claude code continue implementing what i was planing to do. Even if I'am against these kind of "vibe" development, I'am pretty happy with the result.
+
 # Usage
 
 ### 1- Build
