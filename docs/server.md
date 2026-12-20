@@ -29,7 +29,7 @@ That way the server never reads the whole database per query, and you never need
 |---|---|---|
 | GET | `/` | the UI page |
 | GET | `/index.js` | the UI script |
-| GET | `/api/search?q=<query>&n=<count>` | JSON results (`n` defaults to 10, max 200; the UI asks for 20) |
+| GET | `/api/search?q=<query>&n=<count>&scope=<scope>` | JSON results. `n` defaults to 10 (max 200; the UI asks for 20). `scope` is `page` (default), `section` or `chapter` |
 | GET | `/files/<file_id>` | the document itself, shown inline |
 | anything else | | 404 |
 
@@ -37,27 +37,40 @@ That way the server never reads the whole database per query, and you never need
 
 ```json
 {
-  "query": "oscillations libres",
-  "matched_pages": 48,
-  "took_ms": 1.57,
+  "query": "b-tree split",
+  "scope": "chapter",
+  "matched": 72,
+  "took_ms": 3.1,
   "results": [
     {
-      "file_id": 12,
-      "name": "Chap 2.pdf",
-      "path": "/home/…/Chap 2.pdf",
-      "page": 6,
+      "file_id": 0,
+      "name": "Database_Internals_-_Alex_Petrov.pdf",
+      "path": "/home/…/Database_Internals_-_Alex_Petrov.pdf",
       "kind": "pdf",
-      "score": 32.11,
+      "title": "2. B-Tree Basics",
+      "page": 60,
+      "page_start": 44,
+      "page_end": 66,
+      "matched_pages": 20,
+      "score": 19.34,
       "snippet": [
-        { "text": "Chap.2: ", "hit": false },
-        { "text": "OSCILLATIONS", "hit": true },
-        { "text": " ", "hit": false },
-        { "text": "LIBRES", "hit": true }
+        { "text": "… keys ", "hit": false },
+        { "text": "split", "hit": true },
+        { "text": " the ", "hit": false },
+        { "text": "tree", "hit": true }
       ]
     }
   ]
 }
 ```
+
+| Field | Meaning |
+|---|---|
+| `matched` | number of matching pages, sections or chapters, depending on `scope` |
+| `title` | section/chapter title. Empty in page scope and for documents without detected structure (the UI shows "Whole document") |
+| `page` | best matching page, which the snippet comes from |
+| `page_start`, `page_end` | pages covered by the result (both equal `page` in page scope) |
+| `matched_pages` | pages of the result that match at least one query word |
 
 If there's no index, the status is 503 and the body is:
 
@@ -80,6 +93,8 @@ Serves the file at `index.files[file_id].path` with the right `Content-Type` (`a
 ## Web UI behavior (`templates/index.js`)
 
 - Searches as you type (250ms debounce), or on Enter / clicking the button.
-- The query is mirrored into the URL (`?q=…`), so reloads and bookmarks keep it.
+- A **Page / Section / Chapter** switch picks the scope, and changing it re-runs the search.
+- Section/chapter results show the title (linked to its first page), the page range, the number of matching pages, and a "best match on page N" link.
+- The query and scope are mirrored into the URL (`?q=…&scope=chapter`), so reloads and bookmarks keep them.
 - Out-of-order responses are ignored (a `requestId` counter), so a slow early request can't overwrite newer results.
 - Light and dark themes follow the system setting.

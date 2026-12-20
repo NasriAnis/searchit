@@ -15,12 +15,18 @@ struct Index {
     terms: Vec<String>,           // vocabulary, sorted
     postings: Vec<Vec<Posting>>,  // postings[i] = where terms[i] occurs
     avg_page_len: f64,            // average Page::len, for BM25
+    chapters: Units,              // chapter page ranges
+    sections: Units,              // section page ranges
 }
 
-struct FileEntry { path: PathBuf, kind: Kind, stamp: FileStamp }
+struct FileEntry { path: PathBuf, kind: Kind, stamp: FileStamp, headings: Vec<Heading> }
+struct Heading   { level: Level /* Chapter | Section */, title: String, page: u32 }
 struct FileStamp { size: u64, mtime_ns: u128 }        // "has this file changed?"
 struct Page      { file: u32, number: u32, len: u32, text: String }
 struct Posting   { page: u32, tf: u32 }
+
+struct Units     { units: Vec<Unit>, page_to_unit: Vec<u32>, avg_len: f64 }
+struct Unit      { file: u32, title: String, first_page: u32, last_page: u32, len: u32 }
 ```
 
 | Field | Meaning |
@@ -30,6 +36,10 @@ struct Posting   { page: u32, tf: u32 }
 | `Page::len` | number of tokens on the page |
 | `Page::text` | cleaned text, used for snippets, phrases and re-indexing |
 | `Posting::tf` | how many times the term appears on that page |
+| `FileEntry::headings` | chapters/sections detected at scan time, see [scanning.md](scanning.md#chapters-and-sections) |
+| `Unit::first_page`, `last_page` | page **ids** (positions in `pages`), inclusive. A unit is a contiguous range |
+| `Unit::len` | sum of its pages' `len`, for BM25 at chapter/section level |
+| `Units::page_to_unit` | for each page id, the unit containing it |
 
 ## The inverted index
 
@@ -57,6 +67,9 @@ To answer a query, searchit only reads the posting lists of the query's words in
 4. Merge the partial maps **in chunk order**, so postings stay sorted by page.
 5. Sort the vocabulary and split it into the parallel `terms` / `postings` vectors.
 6. Compute `avg_page_len`.
+7. Build the chapter and section `Units` from each file's headings (`structure::build_units`).
+
+Units don't need their own inverted index. At query time, a unit's term frequency is the sum of its pages' postings, found through `page_to_unit`.
 
 `Index::into_extracted()` does the reverse: it regroups stored pages by file. `scan` uses it so unchanged files are reused without re-parsing.
 
@@ -65,7 +78,7 @@ To answer a query, searchit only reads the posting lists of the query's words in
 - `save` writes `index.tmp` and renames it to `index.bin`. A rename is atomic on the same filesystem, so a crash mid-write or a server reading at the same moment never sees a partial file.
 - `load` fails with a clear message if the file is missing ("run `searchit scan <dir>` first") or if `version` doesn't match.
 
-**When you change any of these structs, bump `INDEX_VERSION`.** Otherwise old index files would deserialize into garbage or fail with a cryptic error.
+**When you change any of these structs, or how text and headings are extracted, bump `INDEX_VERSION`.** Otherwise old index files would deserialize into garbage or fail with a cryptic error, and cached files would keep data extracted by the old code. The current version is 3.
 
 ## Size
 

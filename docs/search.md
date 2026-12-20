@@ -2,7 +2,7 @@
 
 Code: [`src/search.rs`](../src/search.rs), [`src/token.rs`](../src/token.rs)
 
-`search::search(&index, query, limit)` is a pure function with no I/O. The CLI and the server both call it.
+`search::search(&index, query, limit, scope)` is a pure function with no I/O. The CLI and the server both call it. `scope` is `Page`, `Section` or `Chapter`: what one result is. See [Scopes](#scopes-page-section-chapter).
 
 ## 1. Tokenizing
 
@@ -90,9 +90,23 @@ The index doesn't store word positions. Positions are only needed for the best c
 
 - **Phrases:** a page without every quoted phrase is dropped.
 - **Proximity:** count how many consecutive pairs of the query sequence appear next to each other, in order, on the page. `score *= 1 + PROXIMITY_WEIGHT × (pairs found / pairs total)`. A page with "binary search tree" verbatim gets ×2.
-- **Table-of-contents penalty:** `looks_like_toc` counts dot leaders (`. .`, `...`, `…`). If they make up at least ~10% of the characters, `score *= TOC_PENALTY` (0.3). These pages contain every keyword of the book and otherwise match everything.
+- **Table-of-contents penalty:** `looks_like_toc` counts dot leaders (`. .`, `...`, `…`). If they make up at least ~10% of the characters, `score *= TOC_PENALTY` (0.3). These pages contain every keyword of the book and otherwise match everything. Pages inside a chapter titled `Index`, `Contents`, `Sommaire`, `Bibliography`, `References` or `Table of contents`/`Table des matières` (`structure::is_pointer_title`) get the same penalty: a back-of-book index has no dot leaders but lists every keyword too.
 
 The results are sorted again and cut to `limit`.
+
+## Scopes: page, section, chapter
+
+With `Scope::Section` or `Scope::Chapter`, each section or chapter is ranked **as one document**. Units are page ranges (see [scanning.md](scanning.md#chapters-and-sections)), so this needs no second index:
+
+- **BM25 at unit level.** For each term, a unit's `tf` is the sum of its pages' `tf` (through `page_to_unit`), its length is `Unit::len`, `df` is the number of units containing the term, `N` is the number of units, and `avg_len` is `Units::avg_len`. A chapter that covers the topic over 20 pages beats one that mentions it once, while `k1` saturation and length normalization stop the longest chapter from winning by size alone.
+- **Coverage** is computed per unit the same way.
+- **Re-ranking:** the top `UNIT_CANDIDATES_FOR_RERANK` (60) units are re-ranked using their `PAGES_PER_UNIT_FOR_RERANK` (5) best pages, ordered by page-level score. A unit is kept if one of those pages has every quoted phrase. The unit gets the best proximity bonus among those pages, and the TOC penalty only if all of them look like TOC pages.
+- **Best page:** the examined page with the highest adjusted page score. The snippet comes from it, and the UI links to it.
+- `Hit::matched_pages` counts the unit's pages that match at least one term.
+
+The page-level BM25 is always computed, because it chooses the best page inside a unit. In page scope, `Hit::unit` and `Hit::best_page` are both the page id.
+
+`search::locate(&index, scope, &hit)` turns a hit into a file, a title, a page range and a best page, as page numbers. The CLI and server both use it.
 
 ## 7. Snippets
 
@@ -102,14 +116,20 @@ For each final hit, `snippet` slides a 30-word window (`SNIPPET_TOKENS`) over th
 
 ```rust
 SearchOutput {
-    hits: Vec<Hit { page: u32, score: f64, snippet: Vec<Fragment> }>,
-    matched_pages: usize,   // pages matching at least one term (before the phrase filter)
+    hits: Vec<Hit {
+        unit: u32,           // page id (page scope) or unit id in index.sections / index.chapters
+        best_page: u32,      // page id of the best page; the snippet comes from it
+        score: f64,
+        snippet: Vec<Fragment>,
+        matched_pages: u32,  // pages of the unit matching at least one term
+    }>,
+    matched: usize,          // units matching at least one term (before the phrase filter)
 }
 ```
 
 ## Debugging a bad ranking
 
-1. Run `searchit search -n 20 <query>` and look at the scores and snippets.
+1. Run `searchit search -n 20 [-s section|chapter] <query>` and look at the scores and snippets. For section/chapter results, also check `searchit structure <file>`: a bad result is often a badly detected chapter.
 2. Snippets with no highlighted words mean the match came from a prefix expansion you didn't expect.
 3. Add a test in `search.rs` that reproduces it with `index_of(&[...pages...])`, then adjust the constants in `config.rs` or the logic.
 

@@ -1,13 +1,13 @@
 # searchit documentation
 
-searchit is a full-text search engine for local documents. It reads your PDF, HTML, TXT and Markdown files, builds an index of every page, and answers queries with the file **and page** to open, plus a snippet of the matching text.
+searchit is a full-text search engine for local documents. It reads your PDF, HTML, TXT and Markdown files, builds an index of every page, and answers queries with the file **and page** to open, plus a snippet of the matching text. It can also rank whole **sections** or **chapters** instead of single pages.
 
 | Page | What it covers |
 |---|---|
 | [Architecture](#architecture) (this page) | Overview, repository layout, how data flows |
-| [Scanning](scanning.md) | How files are found, parsed in parallel and re-synced incrementally |
+| [Scanning](scanning.md) | How files are found, parsed in parallel, re-synced incrementally, and how chapters/sections are detected |
 | [Index format](index-format.md) | What is stored on disk and why |
-| [Search and ranking](search.md) | Tokenizing, BM25, coverage, proximity, phrases, snippets |
+| [Search and ranking](search.md) | Tokenizing, BM25, coverage, proximity, phrases, snippets, page/section/chapter scopes |
 | [Server and web UI](server.md) | HTTP routes, JSON API, security model |
 
 ---
@@ -27,8 +27,8 @@ flowchart LR
         A[walk directories] --> B{changed since<br/>last scan?}
         B -- no --> C[reuse stored page text]
         B -- yes --> D[worker pool:<br/>pdftotext / pdf-extract /<br/>html2text / read file]
-        D --> E[clean text<br/>per page]
-        C --> F[build inverted index<br/>in parallel]
+        D --> E[clean text per page<br/>+ chapter/section headings<br/>qpdf outline or text]
+        C --> F[build inverted index<br/>+ chapter/section units]
         E --> F
     end
     F --> G[(index.bin)]
@@ -49,15 +49,16 @@ searchit/
 │   ├── index.html          page + styles
 │   └── index.js            search-as-you-type, renders results and snippets
 └── src/
-    ├── main.rs             CLI entry point: help / scan / search / serve
+    ├── main.rs             CLI entry point: help / scan / search / structure / serve
     ├── config.rs           every tunable constant + index location + worker count
     ├── token.rs            tokenizer and text cleaning (shared by scan and search)
     ├── index.rs            Index data structure, build, load/save
-    ├── search.rs           query parsing, BM25 ranking, re-ranking, snippets
+    ├── search.rs           query parsing, BM25 ranking (page/section/chapter), re-ranking, snippets
+    ├── structure.rs        chapters & sections: outline cleanup, text headings, page-range units
     ├── workers.rs          generic thread pool (spawn_worker_pool)
     ├── scanner/
     │   ├── scan.rs         scan command: walk, diff against old index, parse, build, save
-    │   ├── wrappers.rs     per-format text extraction, directory walk, scan help
+    │   ├── wrappers.rs     per-format text extraction, qpdf outline, directory walk, scan help
     │   └── error_handling.rs   ScanError
     └── server/
         ├── serve.rs        HTTP loop, routes, in-memory index with hot reload
@@ -70,7 +71,8 @@ searchit/
 |---|---|---|
 | `token` | `unicode-normalization` | The **single** definition of what a word is. Indexing and querying both use it, so they always agree. |
 | `index` | `token`, `bincode` | Owns the on-disk format. Builds the inverted index from extracted pages, and turns an old index back into extracted pages for incremental scans. |
-| `search` | `index`, `token`, `config` | Pure function `search(&Index, query, limit) -> SearchOutput`. No I/O, so it's easy to test and the CLI and server share it. |
+| `structure` | `token` | Turns PDF outlines or text headings into chapter/section headings, and headings into *units* (page ranges). |
+| `search` | `index`, `structure`, `token`, `config` | Pure function `search(&Index, query, limit, scope) -> SearchOutput`, plus `locate()` to describe a hit. No I/O, so it's easy to test and the CLI and server share it. |
 | `workers` | std only | Generic job queue over N threads, with panic isolation. Knows nothing about PDFs. |
 | `scanner` | `workers`, `index`, `token` | The `scan` command. |
 | `server` | `search`, `index` | The `serve` command. |
@@ -78,7 +80,7 @@ searchit/
 
 ## Key design decisions
 
-- **Pages are the unit of search.** Every PDF page is its own document for ranking. HTML/TXT/MD files count as a single page. That's what lets results say "page 148".
+- **Pages are the building block.** Every PDF page is its own document for ranking, and HTML/TXT/MD files count as a single page. That's what lets results say "page 148". Sections and chapters are ranges of pages, so they reuse the same page index: no second index is needed.
 - **Scores are computed at query time, not at scan time.** The old design stored a precomputed tf-idf per word per page. That had to be recomputed for every page whenever any file was added, because idf depends on the whole collection. Now the index stores raw counts (term frequency, page length) and BM25 is computed per query, which takes milliseconds.
 - **The index stores the page text.** That costs disk space, but it enables snippets, phrase matching, and re-indexing without re-parsing PDFs (parsing is ~95% of scan time).
 - **One file, written atomically.** Easy to back up, move (`SEARCHIT_DB`) or delete, and never half-written.
@@ -106,8 +108,10 @@ Everything you might want to adjust is in [`src/config.rs`](../src/config.rs):
 | `PREFIX_MAX_EXTRA_CHARS` | 3 | Maximum extra characters a prefix match may have |
 | `PREFIX_MATCH_WEIGHT` | 0.7 | Weight of a prefix match vs an exact match |
 | `CANDIDATES_FOR_RERANK` | 200 | Pages re-ranked using their actual text |
+| `UNIT_CANDIDATES_FOR_RERANK` | 60 | Sections/chapters re-ranked using their text |
+| `PAGES_PER_UNIT_FOR_RERANK` | 5 | Best pages of each section/chapter read during that re-ranking |
 | `PROXIMITY_WEIGHT` | 1.0 | Bonus when query words are adjacent: up to ×(1 + weight) |
-| `TOC_PENALTY` | 0.3 | Multiplier for table-of-contents pages |
+| `TOC_PENALTY` | 0.3 | Multiplier for table-of-contents pages and for pages in chapters like "Index" or "Contents" |
 | `SNIPPET_TOKENS` | 30 | Snippet length in words |
 
 The number of scan workers is `config::workers()`, one per CPU core.

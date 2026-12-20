@@ -7,7 +7,9 @@ searchit is a local search engine for your documents (PDF, HTML, TXT, Markdown).
 ```
 cargo build --release
 ```
-Optional but recommended: install poppler (`pdftotext`). searchit uses it when available. It is about 10x faster than the built-in PDF parser and reads many PDFs that the built-in parser rejects.
+Optional but recommended:
+- poppler (`pdftotext`): about 10x faster than the built-in PDF parser, and reads many PDFs that the built-in parser rejects.
+- `qpdf`: reads PDF bookmarks, which gives the best chapters and sections for searching by chapter or section. Without it, chapters and sections are detected from the text only.
 
 ### 2- Index your folders
 ```
@@ -20,13 +22,25 @@ Re-syncing only parses new or modified files, and files you deleted are dropped 
 ```
 searchit search binary search tree
 searchit search -n 20 "virtual memory" paging
+searchit search -s chapter page fault handler    # rank whole chapters
+searchit search -s section oscillations amorties # rank sections / exercises
+```
+
+### Search by page, section or chapter
+- **page** (default): the single best pages.
+- **section**: sections of a book, or exercises of a TD sheet ("Exercice 3").
+- **chapter**: whole chapters, so a chapter that covers your topic over 20 pages beats one that mentions it once.
+
+Chapters and sections come from the PDF's bookmarks when it has meaningful ones. Otherwise they come from headings in the text, such as `Chapitre 2`, `Chap.2 :`, `Exercice 3` or `Partie II`. A document with no detected structure counts as one whole unit. To see what was detected for a file:
+```
+searchit structure "Database Internals"
 ```
 
 ### 4- Or use the web UI
 ```
 searchit serve        # http://127.0.0.1:8000
 ```
-The server keeps the index in memory and reloads it automatically after a `scan`.
+The server keeps the index in memory and reloads it automatically after a `scan`. The Page / Section / Chapter switch under the search box picks the scope.
 
 The index is stored in `~/.local/share/searchit/index.bin`. Set `SEARCHIT_DB=/some/file` to change that.
 
